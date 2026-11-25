@@ -2,6 +2,7 @@
 
 #[cfg(target_os = "macos")]
 mod ipc;
+mod start_script;
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -20,6 +21,7 @@ pub struct WryPage {
     _ipc: ipc::Ipc,
     pub webview: wry::WebView,
     events: Rc<RefCell<Vec<WebViewEvent>>>,
+    start_script: start_script::StartScript,
 
     /// The page zoom last set with [`Self::set_zoom`].
     zoom: Cell<f32>,
@@ -68,9 +70,8 @@ impl WryPage {
             });
 
         let builder = cfg_select! {
-            target_os = "macos" => {
-                builder.with_initialization_script(ipc::SCRIPT)
-            }
+            // `StartScript` adds `ipc::SCRIPT`.
+            target_os = "macos" => { builder }
             _ => {
                 // `WebView2` only raises `WebMessageReceived` for messages from the top-level
                 // document, so wry's handler already accepts IPC only from the main frame.
@@ -95,11 +96,13 @@ impl WryPage {
             ipc::Ipc::new(ctx, webview.manager(), Rc::clone(&events))
         };
 
+        let start_script = start_script::StartScript::new(&webview);
         let page = Self {
             #[cfg(target_os = "macos")]
             _ipc: ipc,
             webview,
             events,
+            start_script,
             zoom: Cell::new(1.0),
         };
         page.load(source)?;
@@ -117,6 +120,11 @@ impl WryPage {
 
     pub fn evaluate_script(&self, script: &str) -> Result<(), Error> {
         self.webview.evaluate_script(script).map_err(Error::backend)
+    }
+
+    /// See [`crate::Backend::set_document_start_script`].
+    pub fn set_document_start_script(&self, script: Option<&str>) {
+        self.start_script.set(script);
     }
 
     /// Zooms the page by `zoom`, so that it scales together with egui's

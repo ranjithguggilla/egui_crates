@@ -285,6 +285,10 @@ impl Backend for WryBackend {
         self.page.forward();
     }
 
+    fn set_document_start_script(&mut self, script: Option<&str>) {
+        self.page.set_document_start_script(script);
+    }
+
     fn set_theme(&mut self, theme: Theme) {
         // This sets `PreferredColorScheme` of the `WebView2` profile, which the page sees as its
         // `prefers-color-scheme`. Pages that share the profile all get the theme.

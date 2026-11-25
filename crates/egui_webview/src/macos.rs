@@ -239,6 +239,10 @@ impl Backend for WryBackend {
         self.page.forward();
     }
 
+    fn set_document_start_script(&mut self, script: Option<&str>) {
+        self.page.set_document_start_script(script);
+    }
+
     fn set_theme(&mut self, theme: Theme) {
         // `WebKit` gives the page the view's appearance as its `prefers-color-scheme`.
         // SAFETY: `AppKit` defines these constants, and they never change.
