@@ -77,6 +77,7 @@ mod instance;
 #[cfg(all(feature = "wry", target_os = "macos"))]
 mod macos;
 mod mailbox;
+mod style;
 #[cfg(target_arch = "wasm32")]
 mod web;
 mod webviews;
@@ -89,6 +90,7 @@ pub use backend::{Backend, EmbeddedWidget, PageWidget};
 #[cfg(all(feature = "cef", not(target_arch = "wasm32")))]
 pub use chromium::{CefOptions, init as cef_init, run_subprocess as run_cef_subprocess};
 pub use instance::{WebViewInstance, WebViewResponse};
+pub use style::{PageStyle, style_sheet};
 pub use webviews::{WebView, WebViews};
 
 pub mod platform {
