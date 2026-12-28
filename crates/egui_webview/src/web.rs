@@ -17,14 +17,18 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::Arc;
 
-use egui::{Context, EmbeddedViewOutput, FocusDirection};
+use egui::{Context, EmbeddedViewOutput, FocusDirection, Theme};
 use wasm_bindgen::JsCast as _;
 use wasm_bindgen::JsValue;
 use wasm_bindgen::closure::Closure;
 use web_sys::{HtmlCanvasElement, HtmlElement, HtmlIFrameElement, KeyboardEvent, MessageEvent};
 
-use crate::{Backend, Error, WebViewEvent, WebViewSource, warn};
+use crate::{
+    Backend, CommandKind, EmbeddedWidget, Error, JavaScript, PageTrust, PageWidget, WebError,
+    WebViewEvent, WebViewSource, reported_url,
+};
 
 /// The URL that the browser reports for a [`WebViewSource::Html`] page.
 const HTML_URL: &str = "about:srcdoc";
@@ -85,7 +89,7 @@ impl FocusEdge {
                 "style",
                 "position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none;",
             )
-            .ok();
+            .map_err(js_error)?;
 
         let on_focus = {
             let (ctx, left, parked) = (ctx.clone(), Rc::clone(left), Rc::clone(parked));
@@ -147,14 +151,24 @@ pub struct IframeBackend {
     /// run in its page.
     loaded: Rc<Cell<bool>>,
 
-    /// Scripts from [`Backend::evaluate_script`] that wait for the `load` event.
-    pending_scripts: Rc<RefCell<Vec<String>>>,
+    /// Scripts that wait for the `load` event, and the commands that they are for, such as
+    /// [`Backend::evaluate_script`].
+    pending_scripts: Rc<RefCell<Vec<(CommandKind, JavaScript)>>>,
 
     events: Rc<RefCell<Vec<WebViewEvent>>>,
 
     /// The inline styles last set on the container and the `<iframe>`, or `None` while hidden.
     /// Used to skip redundant style writes.
     last_style: Option<Styles>,
+
+    /// The theme from [`Backend::set_theme`]. The `<iframe>` gets it as its `color-scheme`.
+    theme: Theme,
+
+    /// See [`Backend::set_document_start_script`]. Only a [`WebViewSource::Html`] page runs it.
+    document_start_script: Option<JavaScript>,
+
+    /// See [`Backend::set_trust`]. The `<iframe>` gets its sandbox from it.
+    trust: PageTrust,
 
     /// The [`FocusEdge`]s before and after the `<iframe>`, in that order.
     focus_edges: [FocusEdge; 2],
@@ -182,14 +196,9 @@ impl IframeBackend {
         source: &WebViewSource,
         embedded_views: &eframe::EmbeddedViews,
     ) -> Result<Self, Error> {
-        let canvas = embedded_views
-            .canvas()
-            .ok_or_else(|| Error::backend("The embedded views aren't attached to a canvas"))?
-            .clone();
-        let window = web_sys::window().ok_or_else(|| Error::backend("No window"))?;
-        let document = window
-            .document()
-            .ok_or_else(|| Error::backend("No document"))?;
+        let canvas = embedded_views.canvas().ok_or(WebError::NoCanvas)?.clone();
+        let window = web_sys::window().ok_or(WebError::NoWindow)?;
+        let document = window.document().ok_or(WebError::NoDocument)?;
         let parent = embedded_views.container().map_err(js_error)?;
 
         let container: HtmlElement = document
@@ -198,7 +207,9 @@ impl IframeBackend {
             .unchecked_into();
         // We don't know the page's rect yet, so hide it until the first `place`. This also
         // matches `last_style`, which starts as `None`.
-        container.set_attribute("style", "display: none;").ok();
+        container
+            .set_attribute("style", "display: none;")
+            .map_err(js_error)?;
         let iframe: HtmlIFrameElement = document
             .create_element("iframe")
             .map_err(js_error)?
@@ -214,7 +225,7 @@ impl IframeBackend {
         container.append_child(&after.element).map_err(js_error)?;
 
         let loaded = Rc::new(Cell::new(false));
-        let pending_scripts = Rc::new(RefCell::new(Vec::<String>::new()));
+        let pending_scripts = Rc::new(RefCell::new(Vec::<(CommandKind, JavaScript)>::new()));
         let events = Rc::new(RefCell::new(Vec::new()));
 
         let on_load = {
@@ -225,12 +236,16 @@ impl IframeBackend {
             let events = Rc::clone(&events);
             Closure::<dyn FnMut()>::new(move || {
                 loaded.set(true);
-                for script in pending_scripts.take() {
-                    warn(run_script(&iframe, &script));
+                for (command, script) in pending_scripts.take() {
+                    if let Err(error) = run_script(&iframe, &script) {
+                        events
+                            .borrow_mut()
+                            .push(WebViewEvent::CommandFailed { command, error });
+                    }
                 }
-                events
-                    .borrow_mut()
-                    .push(WebViewEvent::Loaded { url: url(&iframe) });
+                if let Some(url) = reported_url(&url(&iframe)) {
+                    events.borrow_mut().push(WebViewEvent::Loaded { url });
+                }
                 ctx.request_repaint();
             })
         };
@@ -277,6 +292,9 @@ impl IframeBackend {
             pending_scripts,
             events,
             last_style: None,
+            theme: Theme::Light,
+            document_start_script: None,
+            trust: PageTrust::default(),
             focus_edges: [before, after],
             focus_left,
             focus_parked,
@@ -286,7 +304,7 @@ impl IframeBackend {
         };
         // Set the source before the `<iframe>` is in the document, so that it doesn't load
         // `about:blank` first.
-        this.load(source)?;
+        this.try_load(source)?;
         parent.append_child(&this.container).map_err(js_error)?;
         Ok(this)
     }
@@ -294,8 +312,8 @@ impl IframeBackend {
     /// The inline styles of the container and the `<iframe>` for `output`.
     ///
     /// `output` is in ui points. `scale` is how many CSS pixels one ui point is, which
-    /// [`css_pixels_per_point`] measures. `visuals` is egui's theme.
-    fn style(output: &EmbeddedViewOutput, scale: f32, visuals: &egui::Visuals) -> Styles {
+    /// [`css_pixels_per_point`] measures.
+    fn style(output: &EmbeddedViewOutput, scale: f32, theme: Theme) -> Styles {
         let rect = output.rect * scale;
         let visible = output.visible * scale;
         let z_index = output.z_index;
@@ -313,24 +331,18 @@ impl IframeBackend {
         );
 
         // The `<iframe>` is positioned relative to the container, which clips it to `visible`.
-        //
-        // Its `color-scheme` follows egui's theme, and its background is egui's panel color.
-        // A page that supports that scheme, and the blank page while it loads, show that
-        // background, so a dark app doesn't flash white. A page that only supports the other
-        // scheme gets an opaque background from the browser in its own scheme, so a light-only
-        // page stays readable in a dark app.
+        // An `<iframe>` is transparent where its page paints no background, so give it the
+        // background of a browser tab, which also shows while the page loads. `Canvas` is that
+        // color for the `<iframe>`'s `color-scheme`, so it is dark in the dark theme.
         let offset = rect.min - visible.min;
-        let color_scheme = if visuals.dark_mode { "dark" } else { "light" };
-        let [r, g, b, a] = visuals.panel_fill.to_srgba_unmultiplied();
         let iframe = format!(
             "position: absolute; left: {}px; top: {}px; width: {}px; height: {}px; \
-             border: none; color-scheme: {color_scheme}; \
-             background: rgba({r}, {g}, {b}, {}); pointer-events: auto;",
+             border: none; color-scheme: {}; background: Canvas; pointer-events: auto;",
             offset.x,
             offset.y,
             rect.width(),
             rect.height(),
-            f32::from(a) / 255.0,
+            color_scheme(theme),
         );
         Styles { container, iframe }
     }
@@ -357,113 +369,220 @@ impl IframeBackend {
     }
 }
 
-impl Backend for IframeBackend {
-    fn load(&mut self, source: &WebViewSource) -> Result<(), Error> {
+impl IframeBackend {
+    /// Loads `source`, or says why the page can't start loading it.
+    fn try_load(&mut self, source: &WebViewSource) -> Result<(), Error> {
+        if let WebViewSource::Url(url) = source {
+            self.trust.check(url)?;
+        }
         self.loaded.set(false);
         // Scripts queued for the previous page must not run in the new one.
         self.pending_scripts.borrow_mut().clear();
         let iframe = &self.iframe;
+        // A change to `sandbox` takes effect at the next navigation, so set it before `srcdoc`
+        // and `src`.
+        match self.trust.sandbox() {
+            Some(sandbox) => iframe.set_attribute("sandbox", sandbox),
+            None => iframe.remove_attribute("sandbox"),
+        }
+        .map_err(js_error)?;
         match source {
             WebViewSource::Html(html) => {
-                // Without `allow-same-origin`, the sandbox gives the page an opaque origin, so
-                // it can't access the app's document. A change to `sandbox` takes effect at the
-                // next navigation, so set it before `srcdoc`.
-                iframe
-                    .set_attribute("sandbox", "allow-scripts allow-forms allow-popups")
-                    .map_err(js_error)?;
-                iframe.set_srcdoc(&with_prelude(html));
+                iframe.set_srcdoc(&with_prelude(html, self.document_start_script.as_ref()));
             }
             WebViewSource::Url(url) => {
-                iframe.remove_attribute("sandbox").map_err(js_error)?;
                 // `srcdoc` takes precedence over `src`, and removing `srcdoc` navigates to
                 // `src`. Set `src` first, or the `<iframe>` loads its old `src` (`about:blank`
                 // if it had none) and then the URL.
-                iframe.set_src(url);
+                iframe.set_src(url.as_str());
                 if iframe.has_attribute("srcdoc") {
                     iframe.remove_attribute("srcdoc").map_err(js_error)?;
                 }
             }
         }
         self.source = source.clone();
-        self.events.borrow_mut().push(WebViewEvent::Loading {
-            url: match source {
-                WebViewSource::Html(_) => HTML_URL.to_owned(),
-                WebViewSource::Url(url) => url.clone(),
-            },
-        });
+        let url = match source {
+            WebViewSource::Html(_) => reported_url(HTML_URL),
+            WebViewSource::Url(url) => Some(url.clone()),
+        };
+        if let Some(url) = url {
+            self.events.borrow_mut().push(WebViewEvent::Loading { url });
+        }
         Ok(())
     }
 
-    fn evaluate_script(&mut self, script: &str) -> Result<(), Error> {
-        if self.loaded.get() {
-            run_script(&self.iframe, script)
-        } else {
-            self.pending_scripts.borrow_mut().push(script.to_owned());
-            Ok(())
+    /// Loads `source` for `command`, and reports a failure to start the load.
+    fn load_for(&mut self, command: CommandKind, source: &WebViewSource) {
+        if let Err(err) = self.try_load(source) {
+            self.report(command, err);
         }
+    }
+
+    /// Runs `script` for `command`, or queues it until the page has loaded.
+    fn run_script_for(&self, command: CommandKind, script: &JavaScript) {
+        if !self.loaded.get() {
+            self.pending_scripts
+                .borrow_mut()
+                .push((command, script.clone()));
+        } else if let Err(err) = run_script(&self.iframe, script) {
+            self.report(command, err);
+        }
+    }
+
+    /// Reports a call that failed as a [`WebViewEvent::CommandFailed`].
+    fn report(&self, command: CommandKind, error: Error) {
+        self.events
+            .borrow_mut()
+            .push(WebViewEvent::CommandFailed { command, error });
+    }
+}
+
+impl Backend for IframeBackend {
+    fn name(&self) -> &'static str {
+        "iframe"
+    }
+
+    fn load(&mut self, source: &WebViewSource) {
+        self.load_for(CommandKind::Load, source);
+    }
+
+    fn evaluate_script(&mut self, script: &JavaScript) {
+        self.run_script_for(CommandKind::EvaluateScript, script);
     }
 
     fn reload(&mut self) {
         // A cross-origin page doesn't let the app call `location.reload()`, so load the source
         // again. This discards any navigation within the page since the last `load`.
-        warn(self.load(&self.source.clone()));
+        self.load_for(CommandKind::Reload, &self.source.clone());
     }
 
     fn back(&mut self) {
-        warn(self.evaluate_script("history.back()"));
+        self.run_script_for(CommandKind::Back, &JavaScript::from("history.back()"));
     }
 
     fn forward(&mut self) {
-        warn(self.evaluate_script("history.forward()"));
+        self.run_script_for(CommandKind::Forward, &JavaScript::from("history.forward()"));
+    }
+
+    fn can_go_back(&self) -> bool {
+        true // A cross-origin page doesn't tell the app.
+    }
+
+    fn can_go_forward(&self) -> bool {
+        true // A cross-origin page doesn't tell the app.
+    }
+
+    fn widget(&self) -> Arc<dyn PageWidget> {
+        Arc::new(EmbeddedWidget::BELOW)
     }
 
     fn place(&mut self, ctx: &Context, output: Option<&EmbeddedViewOutput>) {
         // A hidden page needs no scale, so it doesn't measure the canvas.
         let style = output.map(|output| {
             let scale = css_pixels_per_point(ctx, &self.canvas.get_bounding_client_rect());
-            Self::style(output, scale, &ctx.global_style().visuals)
+            Self::style(output, scale, self.theme)
         });
         if style == self.last_style {
             return;
         }
-        match &style {
-            None => {
-                self.container.set_attribute("style", "display: none;").ok();
-            }
-            Some(Styles { container, iframe }) => {
-                self.container.set_attribute("style", container).ok();
-                self.iframe.set_attribute("style", iframe).ok();
-            }
+        let result = match &style {
+            None => self.container.set_attribute("style", "display: none;"),
+            Some(Styles { container, iframe }) => self
+                .container
+                .set_attribute("style", container)
+                .and_then(|()| self.iframe.set_attribute("style", iframe)),
+        };
+        if let Err(err) = result {
+            self.report(CommandKind::Internal, js_error(err));
         }
+        // Even if it failed, so that a failure is reported once, and not in every frame.
         self.last_style = style;
     }
 
-    fn focus(&mut self, direction: FocusDirection) {
-        // From an edge, the browser's next Tab (or Shift-Tab) moves the focus into the page,
-        // whatever its origin.
-        let [before, after] = &self.focus_edges;
-        match direction {
-            FocusDirection::Next => before.element.focus(),
-            FocusDirection::Previous => after.element.focus(),
-            _ => self.iframe.focus(),
+    fn set_document_start_script(&mut self, script: Option<&JavaScript>) {
+        // The app can't run a script at the start of a document that the browser loads from a
+        // URL. An HTML page gets the script in its prelude.
+        self.document_start_script = script.cloned();
+        // Give it to an HTML page that still loads too. Setting `srcdoc` again starts the load
+        // over, which costs little this early, and the browser reports one `load`.
+        if !self.loaded.get()
+            && let WebViewSource::Html(html) = &self.source
+        {
+            self.iframe.set_srcdoc(&with_prelude(html, script));
         }
-        .ok();
+    }
+
+    fn apply_style(&mut self, script: &JavaScript) {
+        if self.loaded.get()
+            && runs_app_scripts(&self.iframe)
+            && let Err(err) = run_script(&self.iframe, script)
+        {
+            self.report(CommandKind::Internal, err);
+        }
+    }
+
+    fn set_trust(&mut self, trust: PageTrust) {
+        if self.trust == trust {
+            return;
+        }
+        self.trust = trust;
+        if let Err(err) = self.try_load(&self.source.clone()) {
+            // The document must not keep the trust that the app took back.
+            self.report(CommandKind::SetTrust, err);
+            self.load_for(CommandKind::SetTrust, &WebViewSource::Html(String::new()));
+        }
+    }
+
+    fn set_theme(&mut self, theme: Theme) {
+        // The page's `prefers-color-scheme` follows the `<iframe>`'s `color-scheme`. `place`
+        // includes it when it writes the whole style. Set it here too, so that a hidden page
+        // gets it before `place` runs again.
+        self.theme = theme;
+        if let Err(err) = self
+            .iframe
+            .style()
+            .set_property("color-scheme", color_scheme(theme))
+        {
+            self.report(CommandKind::Internal, js_error(err));
+        }
+    }
+
+    fn focus(&mut self, direction: FocusDirection) {
+        // In a page that runs the app's scripts, focus the element directly instead of parking
+        // the focus on an edge. Don't queue the script while the page loads, because the focus
+        // may have moved elsewhere by the time it runs.
+        let script = crate::backend::focus_script(direction)
+            .filter(|_| self.loaded.get() && runs_app_scripts(&self.iframe));
+        if let Some(script) = &script {
+            // Chromium ignores `focus()` in a cross-origin page, such as a sandboxed `srcdoc`
+            // page, unless its frame has the focus, or the user clicked or pressed a key in the
+            // page in the last few seconds. So focus the frame first.
+            if let Err(err) = self.iframe.focus() {
+                self.report(CommandKind::Internal, js_error(err));
+            }
+            if let Err(err) = run_script(&self.iframe, script) {
+                self.report(CommandKind::Internal, err);
+            }
+        } else {
+            // From an edge, the browser's next Tab (or Shift-Tab) moves the focus into the page,
+            // whatever its origin.
+            let [before, after] = &self.focus_edges;
+            let focused = match direction {
+                FocusDirection::Next => before.element.focus(),
+                FocusDirection::Previous => after.element.focus(),
+                _ => self.iframe.focus(),
+            };
+            if let Err(err) = focused {
+                self.report(CommandKind::Internal, js_error(err));
+            }
+        }
         // If an edge's `focus` event fired, it was for this call, not for the focus leaving
         // the page.
         self.focus_left.set(None);
-        self.focus_parked.set(matches!(
-            direction,
-            FocusDirection::Next | FocusDirection::Previous
-        ));
-        // In a page that runs the app's scripts, focus the element directly instead of waiting
-        // for that Tab. Don't queue the script while the page loads, because the focus may
-        // have moved elsewhere by the time it runs.
-        if let Some(script) = crate::backend::focus_script(direction)
-            && self.loaded.get()
-            && let Err(err) = run_script(&self.iframe, &script)
-        {
-            log::debug!("egui_webview: can't focus an element of the page: {err}");
-        }
+        self.focus_parked.set(
+            script.is_none()
+                && matches!(direction, FocusDirection::Next | FocusDirection::Previous),
+        );
     }
 
     fn blur(&mut self) {
@@ -472,7 +591,9 @@ impl Backend for IframeBackend {
             // As in eframe, focusing the canvas must not scroll the document it's embedded in.
             let options = web_sys::FocusOptions::new();
             options.set_prevent_scroll(true);
-            self.canvas.focus_with_options(&options).ok();
+            if let Err(err) = self.canvas.focus_with_options(&options) {
+                self.report(CommandKind::Internal, js_error(err));
+            }
         }
     }
 
@@ -495,18 +616,19 @@ impl Drop for IframeBackend {
         // so give it to the canvas first.
         self.blur();
         if let Some(window) = web_sys::window() {
-            window
-                .remove_event_listener_with_callback(
-                    "message",
-                    self.on_message.as_ref().unchecked_ref(),
-                )
-                .ok();
-            window
-                .remove_event_listener_with_callback(
-                    "blur",
-                    self.on_window_blur.as_ref().unchecked_ref(),
-                )
-                .ok();
+            let listeners: [(&str, &js_sys::Function); 2] = [
+                ("message", self.on_message.as_ref().unchecked_ref()),
+                ("blur", self.on_window_blur.as_ref().unchecked_ref()),
+            ];
+            for (name, listener) in listeners {
+                if let Err(err) = window.remove_event_listener_with_callback(name, listener) {
+                    // The page is gone, so there are no more events to report this in.
+                    log::warn!(
+                        "egui_webview: failed to remove the `{name}` listener: {}",
+                        js_error(err)
+                    );
+                }
+            }
         }
         self.iframe.set_onload(None);
         self.container.remove();
@@ -528,21 +650,31 @@ fn css_pixels_per_point(ctx: &Context, canvas: &web_sys::DomRect) -> f32 {
     }
 }
 
+/// Whether the app can run scripts in the page of `iframe`: an HTML page through its
+/// prelude, and a page of the app's own origin. The app can't see the document of a
+/// cross-origin page.
+fn runs_app_scripts(iframe: &HtmlIFrameElement) -> bool {
+    iframe.has_attribute("srcdoc") || iframe.content_document().is_some()
+}
+
 /// Runs `script` in the loaded page of `iframe`.
 ///
 /// # Errors
 /// If the `<iframe>` has no page, the page is cross-origin, or the script throws in a
 /// same-origin page.
-fn run_script(iframe: &HtmlIFrameElement, script: &str) -> Result<(), Error> {
-    let page = iframe
-        .content_window()
-        .ok_or_else(|| Error::backend("The iframe has no page"))?;
+fn run_script(iframe: &HtmlIFrameElement, script: &JavaScript) -> Result<(), Error> {
+    let JavaScript(script) = script;
+    let page = iframe.content_window().ok_or(WebError::NoPage)?;
     if iframe.has_attribute("srcdoc") {
         // A `srcdoc` page has an opaque origin, so post the script to the prelude, which
         // evaluates it.
         let message = js_sys::Object::new();
-        js_sys::Reflect::set(&message, &"__egui_webview_eval".into(), &script.into())
-            .map_err(js_error)?;
+        js_sys::Reflect::set(
+            &message,
+            &"__egui_webview_eval".into(),
+            &script.as_str().into(),
+        )
+        .map_err(js_error)?;
         page.post_message(&message, "*").map_err(js_error)
     } else {
         // Reading `eval` from a cross-origin window throws a `SecurityError`.
@@ -550,7 +682,7 @@ fn run_script(iframe: &HtmlIFrameElement, script: &str) -> Result<(), Error> {
             .map_err(js_error)?
             .dyn_into()
             .map_err(js_error)?;
-        eval.call1(&page, &script.into())
+        eval.call1(&page, &script.as_str().into())
             .map(drop)
             .map_err(js_error)
     }
@@ -569,8 +701,11 @@ fn url(iframe: &HtmlIFrameElement) -> String {
         .unwrap_or_else(|| iframe.src())
 }
 
-/// Inserts [`HTML_PRELUDE`] at the start of `html`, after the doctype, which must come first.
-fn with_prelude(html: &str) -> String {
+/// Inserts [`HTML_PRELUDE`] and `document_start_script` at the start of `html`, after the
+/// doctype, which must come first.
+///
+/// `document_start_script` must not contain `</script>`.
+fn with_prelude(html: &str, document_start_script: Option<&JavaScript>) -> String {
     let trimmed = html.trim_start();
     let doctype_end = trimmed
         .get(..9)
@@ -578,13 +713,25 @@ fn with_prelude(html: &str) -> String {
         .and_then(|_| trimmed.find('>'))
         .map_or(0, |end| end + 1);
     let (doctype, rest) = trimmed.split_at(doctype_end);
-    format!("{doctype}{HTML_PRELUDE}{rest}")
+    let start_script = document_start_script
+        .map(|JavaScript(script)| format!("<script>{script}</script>"))
+        .unwrap_or_default();
+    format!("{doctype}{HTML_PRELUDE}{start_script}{rest}")
+}
+
+/// The CSS `color-scheme` of `theme`.
+fn color_scheme(theme: Theme) -> &'static str {
+    match theme {
+        Theme::Dark => "dark",
+        Theme::Light => "light",
+    }
 }
 
 fn js_error(err: impl Into<JsValue>) -> Error {
     let err = err.into();
-    let message = err
-        .dyn_ref::<js_sys::Error>()
-        .map_or_else(|| format!("{err:?}"), |err| String::from(err.message()));
-    Error::backend(message)
+    let (name, message) = match err.dyn_ref::<js_sys::Error>() {
+        Some(err) => (err.name().into(), err.message().into()),
+        None => (String::new(), format!("{err:?}")),
+    };
+    WebError::Exception { name, message }.into()
 }

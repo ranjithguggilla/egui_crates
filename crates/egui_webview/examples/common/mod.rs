@@ -6,11 +6,32 @@
 /// Runs the app that `create` makes.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn run(title: &str, create: eframe::AppCreator<'static>) -> eframe::Result {
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([800.0, 600.0]),
+    env_logger::init(); // Log to stderr (if you run with `RUST_LOG=debug`).
+
+    // Start the webview runtime right after logging, before anything else. With CEF, Chromium
+    // runs its helper processes (renderer, GPU, …) from this same executable. In such a
+    // process, this call runs the helper and then exits, so nothing below runs there.
+    // With CEF, it is loaded when the first page needs it. If it isn't on this machine, the
+    // webview offers to download it into the platform's cache folder. That needs the
+    // `cef-download` feature.
+    let _runtime = egui_webview::Runtime::new();
+
+    let viewport = egui::ViewportBuilder::default().with_inner_size([800.0, 600.0]);
+    // On Windows, a page only shows through egui's surface in a transparent window.
+    #[cfg(all(wry_backend, target_os = "windows"))]
+    let viewport = viewport.with_transparent(true);
+
+    #[cfg_attr(not(all(wry_backend, target_os = "windows")), expect(unused_mut))]
+    let mut options = eframe::NativeOptions {
+        viewport,
+        // The pages on macOS and Windows need the wgpu renderer.
         renderer: eframe::Renderer::Wgpu,
         ..Default::default()
     };
+    // On Windows, egui has to draw above the page's child window.
+    #[cfg(all(wry_backend, target_os = "windows"))]
+    egui_webview::platform::win32::apply_wgpu_configuration(&mut options.wgpu_options);
+
     eframe::run_native(title, options, create)
 }
 
@@ -20,7 +41,10 @@ pub fn run(title: &str, create: eframe::AppCreator<'static>) -> eframe::Result {
 pub fn run(_title: &str, create: eframe::AppCreator<'static>) -> eframe::Result {
     use eframe::wasm_bindgen::JsCast as _;
 
-    eframe::WebLogger::init(log::LevelFilter::Debug).ok();
+    if let Err(err) = eframe::WebLogger::init(log::LevelFilter::Debug) {
+        log::warn!("Another logger was set, so `log` doesn't go to the console: {err}");
+    }
+    let _runtime = egui_webview::Runtime::new();
 
     wasm_bindgen_futures::spawn_local(async move {
         let canvas = web_sys::window()

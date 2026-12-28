@@ -3,8 +3,8 @@
 
 # Rust compile target directories:
 target
+# `target_ra` is the legacy Rust Analyzer target dir. It now lives inside `target/`.
 target_ra
-target_wasm
 
 # trunk output folder
 crates/egui_table_demo/dist
@@ -20,3 +20,8 @@ crates/egui_webview_demo/dist
 **/tests/snapshots/**/*.old.png
 
 .env
+
+# Playwright (crates/egui_webview/browser_tests)
+node_modules
+playwright-report
+test-results
